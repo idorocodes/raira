@@ -1,26 +1,30 @@
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, VecDeque},
+    collections::{BinaryHeap, HashMap, VecDeque},
 };
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rand_distr::Exp;
 
-struct Request {
-    id: u64,
-    arrival_time: u64,
+use crate::workers::{Status, Worker};
+
+mod workers;
+
+pub struct Request {
+    pub id: u64,
+    pub arrival_time: u64,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
-enum Event {
+pub enum Event {
     Arrival,
-    Completion,
+    Completion(u64), // worker id
 }
 
-struct Simulator {
+pub struct Simulator {
     current_time: u64,
     waiting_request: VecDeque<Request>,
-    request_being_served: Option<Request>,
+    workers: HashMap<u64, Worker>,
     total_time: u64,
     events: BinaryHeap<Reverse<(u64, Event)>>,
     next_id: u64,
@@ -34,11 +38,21 @@ struct Simulator {
 }
 
 impl Simulator {
-    fn new(seed: u64, arrival_rate: f64, service_rate: f64, capacity: usize) -> Simulator {
+    fn new(
+        seed: u64,
+        arrival_rate: f64,
+        service_rate: f64,
+        capacity: usize,
+        num_workers: u64,
+    ) -> Simulator {
+        let mut workers = HashMap::new();
+        for id in 0..num_workers {
+            workers.insert(id, Worker::new());
+        }
         Simulator {
             current_time: 0,
             waiting_request: VecDeque::new(),
-            request_being_served: None,
+            workers,
             total_time: 0,
             events: BinaryHeap::new(),
             next_id: 0,
@@ -52,7 +66,6 @@ impl Simulator {
         }
     }
 
-    // Random gap in microseconds, averaging 1/rate seconds.
     fn random_delay(&mut self, rate: f64) -> u64 {
         let exp = Exp::new(rate).expect("rate must be positive");
         let seconds: f64 = self.rng.sample(exp);
@@ -72,21 +85,41 @@ impl Simulator {
 
             match event {
                 Event::Arrival => self.handle_arrival(),
-                Event::Completion => self.handle_completion(),
+                Event::Completion(id) => self.handle_completion(id),
             }
         }
     }
 
-    // Put a request at the counter and book when it will finish.
-    fn start_service(&mut self, request: Request) {
-        self.request_being_served = Some(request);
+    // Lowest-id idle worker, so runs are repeatable
+    // (HashMap iteration order is random).
+    fn find_idle_worker(&self) -> Option<u64> {
+        self.workers
+            .iter()
+            .filter(|(_, w)| w.status == Status::Idle)
+            .map(|(id, _)| *id)
+            .min()
+    }
+
+    fn busy_count(&self) -> usize {
+        self.workers
+            .values()
+            .filter(|w| w.status == Status::Busy)
+            .count()
+    }
+
+    fn start_service(&mut self, worker_id: u64, request: Request) {
+        // Compute the delay first, so we don't borrow the worker and self at once.
         let rate = self.service_rate;
         let delay = self.random_delay(rate);
-        self.schedule(delay, Event::Completion);
+
+        let worker = self.workers.get_mut(&worker_id).expect("unknown worker");
+        worker.status = Status::Busy;
+        worker.current = Some(request);
+
+        self.schedule(delay, Event::Completion(worker_id));
     }
 
     fn handle_arrival(&mut self) {
-        // Each arrival books the next one.
         let rate = self.arrival_rate;
         let delay = self.random_delay(rate);
         self.schedule(delay, Event::Arrival);
@@ -98,41 +131,45 @@ impl Simulator {
         };
         self.next_id += 1;
 
-        if self.request_being_served.is_none() {
-            self.start_service(request);
-        } else if self.waiting_request.len() + 1 < self.capacity {
+        if let Some(worker_id) = self.find_idle_worker() {
+            self.start_service(worker_id, request);
+        } else if self.busy_count() + self.waiting_request.len() < self.capacity {
             self.waiting_request.push_back(request);
         } else {
             self.rejected += 1;
         }
     }
 
-    fn handle_completion(&mut self) {
-        if let Some(done) = self.request_being_served.take() {
+    fn handle_completion(&mut self, worker_id: u64) {
+        let worker = self.workers.get_mut(&worker_id).expect("unknown worker");
+        if let Some(done) = worker.current.take() {
             self.total_time += self.current_time - done.arrival_time;
             self.completed += 1;
         }
+        worker.status = Status::Idle;
 
         if let Some(next) = self.waiting_request.pop_front() {
-            self.start_service(next);
+            self.start_service(worker_id, next);
         }
     }
 }
 
+fn run_case(num_workers: u64, arrival: f64, service: f64, capacity: usize) {
+    let mut sim = Simulator::new(42, arrival, service, capacity, num_workers);
+    let delay = sim.random_delay(arrival);
+    sim.schedule(delay, Event::Arrival);
+    sim.run(2_000_000_000); // 2,000 simulated seconds
+
+    let rejected = sim.rejected as f64 / sim.arrived as f64 * 100.0;
+    let average = sim.total_time as f64 / sim.completed as f64 / 1000.0;
+    println!(
+        "workers={num_workers} arrival={arrival} service={service}/worker cap={capacity}: \
+         arrived={} rejected={rejected:.2}% avg={average:.1} ms",
+        sim.arrived
+    );
+}
+
 fn main() {
-    let mut simulator = Simulator::new(42, 40.0, 50.0, 12);
-
-    let rate = simulator.arrival_rate;
-    let delay = simulator.random_delay(rate);
-    simulator.schedule(delay, Event::Arrival);
-
-    simulator.run(2_000_000_000); 
-
-    let rejected = simulator.rejected as f64 / simulator.arrived as f64 * 100.0;
-    let average = simulator.total_time as f64 / simulator.completed as f64 / 1000.0;
-
-    println!("arrived:   {}", simulator.arrived);
-    println!("completed: {}", simulator.completed);
-    println!("rejected:  {rejected:.2}%   (theory 1.45%)");
-    println!("avg time:  {average:.1} ms (theory 82.3 ms)");
+    run_case(1, 40.0, 50.0, 12); // theory: 1.45%, 82.3 ms
+    run_case(2, 40.0, 50.0, 12);
 }
