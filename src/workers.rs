@@ -16,6 +16,7 @@ impl Worker {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Debug, Clone, Copy)]
 pub enum Status {
+    Starting,
     Idle,
     Busy,
     Draining,
