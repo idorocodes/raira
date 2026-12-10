@@ -3,6 +3,7 @@ use crate::Request;
 pub struct Worker {
     pub status: Status,
     pub current: Option<Request>,
+    pub busy_since: u64, // when the current request started service
 }
 
 impl Worker {
@@ -10,6 +11,7 @@ impl Worker {
         Worker {
             status: Status::Idle,
             current: None,
+            busy_since: 0,
         }
     }
 }
