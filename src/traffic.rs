@@ -4,9 +4,11 @@ use std::f64::consts::PI;
 pub enum Scenario {
     Steady,
     Wave,
-    Recurring,
     Spike,
     SlowProvider,
+    Recurring, // a 20 s rush every 2 minutes
+    BigRush,   // 350/s for 30 s every 5 minutes, 20/s otherwise
+    BigSpike,  // the same rush, but only once (unpredictable)
 }
 
 impl Scenario {
@@ -21,7 +23,8 @@ impl Scenario {
                 } else {
                     30.0
                 }
-            },
+            }
+            Scenario::SlowProvider => 40.0,
             Scenario::Recurring => {
                 let phase = t % 120.0;
                 if phase >= 60.0 && phase < 80.0 {
@@ -30,7 +33,21 @@ impl Scenario {
                     30.0
                 }
             }
-            Scenario::SlowProvider => 40.0,
+            Scenario::BigRush => {
+                let phase = t % 300.0;
+                if phase >= 200.0 && phase < 230.0 {
+                    350.0
+                } else {
+                    20.0
+                }
+            }
+            Scenario::BigSpike => {
+                if t >= 200.0 && t < 230.0 {
+                    350.0
+                } else {
+                    20.0
+                }
+            }
         }
     }
 
@@ -53,9 +70,10 @@ impl Scenario {
         match self {
             Scenario::Steady => 40.0,
             Scenario::Wave => 65.0,
-              Scenario::Recurring => 110.0,
             Scenario::Spike => 120.0,
             Scenario::SlowProvider => 40.0,
+            Scenario::Recurring => 110.0,
+            Scenario::BigRush | Scenario::BigSpike => 350.0,
         }
     }
 }

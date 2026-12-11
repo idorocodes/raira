@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::f64::consts::PI;
 
 // What a scaler is allowed to know. Everything here is measurable in a real system.
 pub struct Stats {
@@ -11,6 +12,7 @@ pub struct Stats {
 }
 
 pub trait Scaler {
+    #[allow(dead_code)]
     fn name(&self) -> String;
     fn initial_workers(&self) -> usize {
         1
@@ -102,19 +104,188 @@ impl Scaler for MovingAverage {
             self.window.pop_front();
         }
         let avg = self.window.iter().sum::<f64>() / self.window.len() as f64;
-        ((avg * s.avg_service_secs / self.target_util).ceil() as usize).max(1)
+        workers_for(avg, s.avg_service_secs, self.target_util)
     }
 }
 
+// ---------------------------------------------------------------------------
+// Classic forecasters. They all use the same formula as MovingAverage and
+// Learned, so the only difference is how the future rate is forecast.
+// ---------------------------------------------------------------------------
+fn workers_for(forecast: f64, avg_service_secs: f64, target_util: f64) -> usize {
+    ((forecast.max(0.0) * avg_service_secs / target_util).ceil() as usize).max(1)
+}
+
+// "Same as one period ago": averages the readings around the matching moment
+// one (or more) full periods back. The period must be told to it.
+pub struct SeasonalNaive {
+    period: usize,
+    horizon: usize,
+    target_util: f64,
+    history: VecDeque<f64>,
+}
+
+impl SeasonalNaive {
+    pub fn new(period: usize, horizon: usize, target_util: f64) -> Self {
+        SeasonalNaive {
+            period,
+            horizon,
+            target_util,
+            history: VecDeque::new(),
+        }
+    }
+}
+
+impl Scaler for SeasonalNaive {
+    fn name(&self) -> String {
+        "SeasonalNaive".to_string()
+    }
+    fn desired_workers(&mut self, s: &Stats) -> usize {
+        let rate = s.arrival_rate;
+        self.history.push_back(rate);
+        let k = (self.horizon + self.period - 1) / self.period;
+        let o = k * self.period - self.horizon; // ticks back to the matching moment
+        while self.history.len() > o + 2 {
+            self.history.pop_front();
+        }
+        let len = self.history.len();
+        let mut forecast = rate; // until a full period of history exists
+        if len > o {
+            let mut vals = vec![self.history[len - 1 - o]];
+            if o >= 1 {
+                vals.push(self.history[len - o]);
+            }
+            if len > o + 1 {
+                vals.push(self.history[len - 2 - o]);
+            }
+            forecast = vals.iter().sum::<f64>() / vals.len() as f64;
+        }
+        workers_for(forecast, s.avg_service_secs, self.target_util)
+    }
+}
+
+// Holt's linear trend: smoothed level plus smoothed trend, extended `horizon` ticks.
+pub struct Holt {
+    alpha: f64,
+    beta: f64,
+    horizon: usize,
+    target_util: f64,
+    level: Option<f64>,
+    trend: f64,
+}
+
+impl Holt {
+    pub fn new(alpha: f64, beta: f64, horizon: usize, target_util: f64) -> Self {
+        Holt {
+            alpha,
+            beta,
+            horizon,
+            target_util,
+            level: None,
+            trend: 0.0,
+        }
+    }
+}
+
+impl Scaler for Holt {
+    fn name(&self) -> String {
+        "Holt".to_string()
+    }
+    fn desired_workers(&mut self, s: &Stats) -> usize {
+        let rate = s.arrival_rate;
+        let level = match self.level {
+            None => rate,
+            Some(l) => {
+                let new_l = self.alpha * rate + (1.0 - self.alpha) * (l + self.trend);
+                self.trend = self.beta * (new_l - l) + (1.0 - self.beta) * self.trend;
+                new_l
+            }
+        };
+        self.level = Some(level);
+        let forecast = level + self.horizon as f64 * self.trend;
+        workers_for(forecast, s.avg_service_secs, self.target_util)
+    }
+}
+
+// Additive Holt-Winters: level + trend + a repeating seasonal pattern of `period` ticks.
+pub struct HoltWinters {
+    alpha: f64,
+    beta: f64,
+    gamma: f64,
+    period: usize,
+    horizon: usize,
+    target_util: f64,
+    readings: usize,
+    first_period: Vec<f64>,
+    level: f64,
+    trend: f64,
+    season: Vec<f64>,
+}
+
+impl HoltWinters {
+    pub fn new(
+        alpha: f64,
+        gamma: f64,
+        period: usize,
+        horizon: usize,
+        target_util: f64,
+    ) -> Self {
+        HoltWinters {
+            alpha,
+            beta: 0.1, // fixed
+            gamma,
+            period,
+            horizon,
+            target_util,
+            readings: 0,
+            first_period: Vec::new(),
+            level: 0.0,
+            trend: 0.0,
+            season: Vec::new(),
+        }
+    }
+}
+
+impl Scaler for HoltWinters {
+    fn name(&self) -> String {
+        "HoltWinters".to_string()
+    }
+    fn desired_workers(&mut self, s: &Stats) -> usize {
+        let rate = s.arrival_rate;
+        let n = self.readings;
+        self.readings += 1;
+
+        let forecast;
+        if n < self.period {
+            // Learning the first full period; forecast = last value.
+            self.first_period.push(rate);
+            if n + 1 == self.period {
+                self.level = self.first_period.iter().sum::<f64>() / self.period as f64;
+                self.trend = 0.0;
+                self.season = self.first_period.iter().map(|r| r - self.level).collect();
+            }
+            forecast = rate;
+        } else {
+            let i = n % self.period;
+            let (l_prev, b_prev) = (self.level, self.trend);
+            self.level = self.alpha * (rate - self.season[i]) + (1.0 - self.alpha) * (l_prev + b_prev);
+            self.trend = self.beta * (self.level - l_prev) + (1.0 - self.beta) * b_prev;
+            self.season[i] = self.gamma * (rate - self.level) + (1.0 - self.gamma) * self.season[i];
+            forecast = self.level
+                + self.horizon as f64 * self.trend
+                + self.season[(n + self.horizon) % self.period];
+        }
+        workers_for(forecast, s.avg_service_secs, self.target_util)
+    }
+}
 
 // ---------------------------------------------------------------------------
-// The learned scaler: an online linear model (recursive least squares) that
-// forecasts the arrival rate `horizon` ticks ahead from the last `lags`
-// readings, and keeps learning as new readings arrive.
-// It then uses the SAME formula as MovingAverage, so the only difference
-// between the two is "learned forecast" vs "moving average".
+// The learned scaler: an online linear model (recursive least squares) with
+// Fourier clock features that forecasts the arrival rate `horizon` ticks ahead
+// from the last `lags` readings and current time, learning continuously.
 // ---------------------------------------------------------------------------
 const RATE_SCALE: f64 = 100.0; // keep model inputs near 0..1
+const CANDIDATE_PERIODS_SECS: [f64; 3] = [60.0, 120.0, 300.0]; // 12, 24, 60 ticks
 
 pub struct Learned {
     lags: usize,
@@ -131,7 +302,9 @@ pub struct Learned {
 
 impl Learned {
     pub fn new(lags: usize, horizon: usize, target_util: f64) -> Self {
-        let n = lags + 1; // lags + bias
+        // lags + 2 harmonics (sin + cos = 4 features) per candidate period + bias
+        let n_fourier = CANDIDATE_PERIODS_SECS.len() * 4;
+        let n = lags + n_fourier + 1;
         let mut w = vec![0.0; n];
         w[lags - 1] = 1.0; // start as "next = latest reading"
         let mut p = vec![vec![0.0; n]; n];
@@ -142,8 +315,8 @@ impl Learned {
             lags,
             horizon,
             target_util,
-            forget: 0.99,
-            warmup: 12,
+            forget: 0.995,
+            warmup: 6,
             history: VecDeque::new(),
             pending: VecDeque::new(),
             w,
@@ -152,8 +325,15 @@ impl Learned {
         }
     }
 
-    fn features(&self) -> Vec<f64> {
+    fn features(&self, now_secs: f64) -> Vec<f64> {
         let mut x: Vec<f64> = self.history.iter().map(|r| r / RATE_SCALE).collect();
+        for &period in &CANDIDATE_PERIODS_SECS {
+            let angle = 2.0 * PI * now_secs / period;
+            x.push(angle.sin());
+            x.push(angle.cos());
+            x.push((2.0 * angle).sin());
+            x.push((2.0 * angle).cos());
+        }
         x.push(1.0);
         x
     }
@@ -181,11 +361,9 @@ impl Learned {
             }
         }
     }
-}
 
-impl Learned {
-    // Feed the latest rate reading; get back the forecast for `horizon` ticks ahead.
-    pub fn forecast(&mut self, rate: f64) -> f64 {
+    // Feed the latest rate reading and current clock; get forecast `horizon` ticks ahead.
+    pub fn forecast(&mut self, rate: f64, now_secs: f64) -> f64 {
         self.history.push_back(rate);
         if self.history.len() > self.lags {
             self.history.pop_front();
@@ -194,7 +372,7 @@ impl Learned {
 
         let mut forecast = avg; // fallback until the model has seen enough
         if self.history.len() == self.lags {
-            let x = self.features();
+            let x = self.features(now_secs);
             self.pending.push_back(x.clone());
             if self.pending.len() > self.horizon {
                 let old = self.pending.pop_front().unwrap();
@@ -202,8 +380,7 @@ impl Learned {
                 self.trained += 1;
             }
             if self.trained >= self.warmup {
-                let max_hist = self.history.iter().cloned().fold(0.0, f64::max);
-                forecast = (self.predict(&x) * RATE_SCALE).clamp(0.0, 2.0 * max_hist);
+                forecast = (self.predict(&x) * RATE_SCALE).clamp(0.0, 500.0);
             }
         }
         forecast
@@ -215,15 +392,14 @@ impl Scaler for Learned {
         "Learned".to_string()
     }
     fn desired_workers(&mut self, s: &Stats) -> usize {
-        let forecast = self.forecast(s.arrival_rate);
-        ((forecast * s.avg_service_secs / self.target_util).ceil() as usize).max(1)
+        let forecast = self.forecast(s.arrival_rate, s.now_secs);
+        workers_for(forecast, s.avg_service_secs, self.target_util)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::PI;
 
     // Does the model actually forecast better than naive methods?
     // Rates are 5-second counts of a wave with Poisson-like noise.
@@ -235,7 +411,9 @@ mod tests {
         let mut seed: u64 = 12345;
         let mut noise = || {
             // tiny LCG, roughly +-7% noise like a 5 s count of ~40/s traffic
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((seed >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 2.0 * 0.07
         };
         let rates: Vec<f64> = (0..600)
@@ -245,8 +423,8 @@ mod tests {
             })
             .collect();
         let mut forecasts = Vec::new();
-        for &r in &rates {
-            forecasts.push(m.forecast(r));
+        for (k, &r) in rates.iter().enumerate() {
+            forecasts.push(m.forecast(r, k as f64 * 5.0));
         }
         for k in 60..(rates.len() - horizon) {
             let truth = rates[k + horizon];
@@ -258,7 +436,10 @@ mod tests {
         }
         println!(
             "mean abs error, forecasting {} ticks ahead: Learned {:.2} | last value {:.2} | 6-tick average {:.2}",
-            horizon, e_l / n, e_p / n, e_ma / n
+            horizon,
+            e_l / n,
+            e_p / n,
+            e_ma / n
         );
         assert!(e_l / n < e_p / n, "model should beat 'last value' on a wave");
     }

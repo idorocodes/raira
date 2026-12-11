@@ -6,7 +6,9 @@ use std::{
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use rand_distr::Exp;
 
-use crate::scalers::{Fixed, Learned, MovingAverage, Scaler, Stats, Threshold};
+use crate::scalers::{
+    Fixed, Holt, HoltWinters, Learned, MovingAverage, Scaler, SeasonalNaive, Stats, Threshold,
+};
 use crate::traffic::Scenario;
 use crate::workers::{Status, Worker};
 
@@ -46,6 +48,7 @@ pub struct Simulator {
     base_service_rate: f64,
     capacity: usize,
     deadline: u64,
+    startup_delay: u64,
     rng: StdRng,
     avg_service: f64, // running average service time, microseconds
     latencies: Vec<u64>,
@@ -61,7 +64,6 @@ pub struct Simulator {
     tick_arrived: u64,
     tick_busy: u64,
     tick_cost: u64,
-     startup_delay: u64,
 }
 
 impl Simulator {
@@ -72,7 +74,6 @@ impl Simulator {
         capacity: usize,
         num_workers: u64,
         scaler: Box<dyn Scaler>,
-        
         startup_delay: u64,
     ) -> Simulator {
         let mut workers = HashMap::new();
@@ -87,9 +88,9 @@ impl Simulator {
             next_id: 0,
             scenario,
             base_service_rate,
-            startup_delay,
             capacity,
             deadline: DEADLINE,
+            startup_delay,
             rng: StdRng::seed_from_u64(seed),
             avg_service: 1_000_000.0 / base_service_rate,
             latencies: Vec::new(),
@@ -196,9 +197,8 @@ impl Simulator {
         let mut worker = Worker::new();
         worker.status = Status::Starting;
         self.workers.insert(id, worker);
-let delay = self.startup_delay;
+        let delay = self.startup_delay;
         self.schedule(delay, Event::WorkerReady(id));
-       
         id
     }
 
@@ -416,7 +416,6 @@ let delay = self.startup_delay;
     }
 }
 
-
 #[derive(Clone)]
 struct Outcome {
     miss: f64,
@@ -449,7 +448,7 @@ fn run_one(
 // ---------------------------------------------------------------------------
 // Tuning and evaluation
 // ---------------------------------------------------------------------------
-type Maker = Box<dyn Fn() -> Box<dyn Scaler>>;
+type Maker = Box<dyn Fn() -> Box<dyn Scaler> + Send + Sync>;
 
 struct Candidate {
     label: String,
@@ -485,39 +484,58 @@ fn ci95(v: &[f64]) -> f64 {
 
 const SLO_MISS: f64 = 1.0; // target: at most 1% of payments miss the deadline
 
-// Rule: cheapest candidate that meets the target on the practice seeds;
+// Score every candidate on the practice seeds, in parallel: (mean miss %, mean cost).
+fn score_all(cands: &[Candidate], setup: &Setup, seeds: &[u64]) -> Vec<(f64, f64)> {
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let chunk = ((cands.len() + threads - 1) / threads).max(1);
+    let mut out = vec![(0.0, 0.0); cands.len()];
+    std::thread::scope(|scope| {
+        for (cs, os) in cands.chunks(chunk).zip(out.chunks_mut(chunk)) {
+            scope.spawn(move || {
+                for (c, o) in cs.iter().zip(os.iter_mut()) {
+                    let outs = run_seeds(setup, c, seeds);
+                    let miss = mean(&outs.iter().map(|x| x.miss).collect::<Vec<_>>());
+                    let cost = mean(&outs.iter().map(|x| x.cost).collect::<Vec<_>>());
+                    *o = (miss, cost);
+                }
+            });
+        }
+    });
+    out
+}
+
+// Rule: the cheapest option that meets the target on the practice seeds;
 // if none does, the one with the fewest misses.
-fn pick_best<'a>(cands: &'a [Candidate], setup: &Setup, seeds: &[u64]) -> &'a Candidate {
-    let scored: Vec<(&Candidate, f64, f64)> = cands
-        .iter()
-        .map(|c| {
-            let outs = run_seeds(setup, c, seeds);
-            let miss = mean(&outs.iter().map(|o| o.miss).collect::<Vec<_>>());
-            let cost = mean(&outs.iter().map(|o| o.cost).collect::<Vec<_>>());
-            (c, miss, cost)
-        })
+fn select_index(scores: &[(f64, f64)]) -> usize {
+    let feasible: Vec<usize> = (0..scores.len())
+        .filter(|&i| scores[i].0 <= SLO_MISS)
         .collect();
-    let feasible = scored
-        .iter()
-        .filter(|(_, m, _)| *m <= SLO_MISS)
-        .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap());
-    match feasible {
-        Some((c, _, _)) => c,
-        None => scored
-            .iter()
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+    if feasible.is_empty() {
+        (0..scores.len())
+            .min_by(|&a, &b| scores[a].0.partial_cmp(&scores[b].0).unwrap())
             .unwrap()
-            .0,
+    } else {
+        *feasible
+            .iter()
+            .min_by(|&&a, &&b| scores[a].1.partial_cmp(&scores[b].1).unwrap())
+            .unwrap()
     }
 }
 
 // Search grids. Horizons and cooldowns scale with the startup delay, so every
-// method gets a fair chance to cover it.
+// method gets a fair chance to cover it. "Learned" is always last.
 fn families(startup_secs: u64) -> Vec<(&'static str, Vec<Candidate>)> {
     let ticks = ((startup_secs * SEC) / CONTROL_INTERVAL).max(1) as usize;
+    let utils = [0.6, 0.7, 0.8];
+
+    let mut horizons = vec![1usize, 2, 3, (ticks / 2).max(1), ticks];
+    horizons.sort();
+    horizons.dedup();
 
     let mut fixed = Vec::new();
-    for n in 1..=6usize {
+    for n in 1..=10usize {
         fixed.push(cand(format!("n={n}"), Box::new(move || Box::new(Fixed(n)))));
     }
 
@@ -538,7 +556,7 @@ fn families(startup_secs: u64) -> Vec<(&'static str, Vec<Candidate>)> {
 
     let mut moving = Vec::new();
     for &win in &[1usize, 2, 3, 6, 12] {
-        for &util in &[0.6, 0.7, 0.8] {
+        for &util in &utils {
             moving.push(cand(
                 format!("window={win} util={util}"),
                 Box::new(move || Box::new(MovingAverage::new(win, util))),
@@ -546,33 +564,86 @@ fn families(startup_secs: u64) -> Vec<(&'static str, Vec<Candidate>)> {
         }
     }
 
-    let mut horizons = vec![1usize, 2, 3, (ticks / 2).max(1), ticks];
-    horizons.sort();
-    horizons.dedup();
-    let mut learned = Vec::new();
-    for &lags in &[6usize, 30] {
-        for &horizon in &horizons {
-            for &util in &[0.6, 0.7, 0.8] {
-                learned.push(cand(
-                    format!("lags={lags} horizon={horizon} util={util}"),
-                    Box::new(move || Box::new(Learned::new(lags, horizon, util))),
+    let periods = [12usize, 24, 60]; // ticks; includes the true periods of our traffic
+
+    let mut seasonal = Vec::new();
+    for &p in &periods {
+        for &h in &horizons {
+            for &util in &utils {
+                seasonal.push(cand(
+                    format!("period={p} horizon={h} util={util}"),
+                    Box::new(move || Box::new(SeasonalNaive::new(p, h, util))),
                 ));
             }
         }
     }
+
+    let mut holt = Vec::new();
+    for &alpha in &[0.3, 0.6] {
+        for &beta in &[0.1, 0.3] {
+            for &h in &horizons {
+                for &util in &utils {
+                    holt.push(cand(
+                        format!("a={alpha} b={beta} horizon={h} util={util}"),
+                        Box::new(move || Box::new(Holt::new(alpha, beta, h, util))),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut hw = Vec::new();
+    for &alpha in &[0.3, 0.6] {
+        for &gamma in &[0.2, 0.5] {
+            for &p in &periods {
+                for &h in &horizons {
+                    for &util in &utils {
+                        hw.push(cand(
+                            format!("a={alpha} g={gamma} period={p} horizon={h} util={util}"),
+                            Box::new(move || Box::new(HoltWinters::new(alpha, gamma, p, h, util))),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut learned = Vec::new();
+    for &lags in &[3usize, 6, 12] {
+        for &h in &horizons {
+            for &util in &utils {
+                learned.push(cand(
+                    format!("lags={lags} horizon={h} util={util}"),
+                    Box::new(move || Box::new(Learned::new(lags, h, util))),
+                ));
+            }
+        }
+    }
+
     vec![
         ("Fixed", fixed),
         ("Threshold", threshold),
         ("MovingAvg", moving),
+        ("SeasonalNv", seasonal),
+        ("Holt", holt),
+        ("HoltWint", hw),
         ("Learned", learned),
     ]
+}
+
+struct FamilyResult {
+    name: &'static str,
+    label: String,
+    train: (f64, f64),
+    test: Vec<Outcome>,
 }
 
 struct Summary {
     label: String,
     startup: u64,
-    ma_miss: f64,
-    ma_cost: f64,
+    rival: &'static str,
+    rv_miss: f64,
+    rv_cost: f64,
     ai_miss: f64,
     ai_cost: f64,
     dmiss: f64,
@@ -585,11 +656,20 @@ struct Summary {
 fn main() {
     let train: Vec<u64> = (1..=5).collect();
     let test: Vec<u64> = (101..=120).collect();
-    let cases: [(&str, Scenario, u64); 2] = [
+    let cases: [(&str, Scenario, u64); 4] = [
         ("Wave", Scenario::Wave, 1800),
         ("Recurring", Scenario::Recurring, 1200),
+        ("BigRush", Scenario::BigRush, 1800),
+        ("BigSpike", Scenario::BigSpike, 600),
     ];
     let startups = [5u64, 30, 60, 120];
+
+    println!("FROZEN EXPERIMENT CONFIG");
+    println!("  deadline 1 s | control tick 5 s | workers 1..10 | queue cap 100 | base service 50/s");
+    println!("  practice seeds {train:?} | test seeds 101..=120");
+    println!("  target: <= {SLO_MISS}% misses; pick cheapest meeting it, else fewest misses");
+    println!("  best competitor = best non-Learned family, chosen on practice seeds only\n");
+
     let mut summary: Vec<Summary> = Vec::new();
 
     for (label, scenario, end_sec) in cases {
@@ -600,38 +680,58 @@ fn main() {
                 startup: startup * SEC,
             };
             println!("=== {label} | workers take {startup} s to start ===");
-            let mut ma: Vec<Outcome> = Vec::new();
-            let mut ai: Vec<Outcome> = Vec::new();
+            let mut results: Vec<FamilyResult> = Vec::new();
 
             for (family, cands) in families(startup) {
-                let best = pick_best(&cands, &setup, &train);
+                let scores = score_all(&cands, &setup, &train);
+                let i = select_index(&scores);
+                let best = &cands[i];
                 let outs = run_seeds(&setup, best, &test);
                 let miss: Vec<f64> = outs.iter().map(|o| o.miss).collect();
                 let cost: Vec<f64> = outs.iter().map(|o| o.cost).collect();
                 println!(
-                    "{family:<10} {:<34} miss={:>5.2}% +-{:<4.2}  cost={:>6.0} +-{:<4.0}",
+                    "{family:<10} {:<46} miss={:>5.2}% +-{:<4.2}  cost={:>6.0} +-{:<4.0}",
                     best.label,
                     mean(&miss),
                     ci95(&miss),
                     mean(&cost),
                     ci95(&cost),
                 );
-                if family == "MovingAvg" {
-                    ma = outs;
-                } else if family == "Learned" {
-                    ai = outs;
-                }
+                results.push(FamilyResult {
+                    name: family,
+                    label: best.label.clone(),
+                    train: scores[i],
+                    test: outs,
+                });
             }
 
-            let dmiss: Vec<f64> = ai.iter().zip(&ma).map(|(a, m)| a.miss - m.miss).collect();
-            let dcost: Vec<f64> = ai
+            let learned = results.pop().unwrap();
+            let train_scores: Vec<(f64, f64)> = results.iter().map(|r| r.train).collect();
+            let rival = &results[select_index(&train_scores)];
+
+            let dmiss: Vec<f64> = learned
+                .test
                 .iter()
-                .zip(&ma)
-                .map(|(a, m)| (a.cost - m.cost) / m.cost * 100.0)
+                .zip(&rival.test)
+                .map(|(a, r)| a.miss - r.miss)
                 .collect();
-            let cheaper = ai.iter().zip(&ma).filter(|(a, m)| a.cost < m.cost).count();
+            let dcost: Vec<f64> = learned
+                .test
+                .iter()
+                .zip(&rival.test)
+                .map(|(a, r)| (a.cost - r.cost) / r.cost * 100.0)
+                .collect();
+            let cheaper = learned
+                .test
+                .iter()
+                .zip(&rival.test)
+                .filter(|(a, r)| a.cost < r.cost)
+                .count();
             println!(
-                "  Learned - MovingAvg: misses {:+.2} pp +-{:.2} | cost {:+.1}% +-{:.1} | cheaper in {}/{} seeds\n",
+                "  best competitor = {} ({}); Learned ({}) minus it: misses {:+.2} pp +-{:.2} | cost {:+.1}% +-{:.1} | cheaper in {}/{} seeds\n",
+                rival.name,
+                rival.label,
+                learned.label,
                 mean(&dmiss),
                 ci95(&dmiss),
                 mean(&dcost),
@@ -642,10 +742,11 @@ fn main() {
             summary.push(Summary {
                 label: label.to_string(),
                 startup,
-                ma_miss: mean(&ma.iter().map(|o| o.miss).collect::<Vec<_>>()),
-                ma_cost: mean(&ma.iter().map(|o| o.cost).collect::<Vec<_>>()),
-                ai_miss: mean(&ai.iter().map(|o| o.miss).collect::<Vec<_>>()),
-                ai_cost: mean(&ai.iter().map(|o| o.cost).collect::<Vec<_>>()),
+                rival: rival.name,
+                rv_miss: mean(&rival.test.iter().map(|o| o.miss).collect::<Vec<_>>()),
+                rv_cost: mean(&rival.test.iter().map(|o| o.cost).collect::<Vec<_>>()),
+                ai_miss: mean(&learned.test.iter().map(|o| o.miss).collect::<Vec<_>>()),
+                ai_cost: mean(&learned.test.iter().map(|o| o.cost).collect::<Vec<_>>()),
                 dmiss: mean(&dmiss),
                 dmiss_ci: ci95(&dmiss),
                 dcost: mean(&dcost),
@@ -655,12 +756,15 @@ fn main() {
         }
     }
 
-    println!("================ SUMMARY: tuned MovingAvg vs Learned (20 test seeds) ================");
-    println!("{:<10} {:>7} | {:>16} | {:>16} | {:>18} | {:>18} | cheaper", "scenario", "startup", "MovingAvg m/c", "Learned m/c", "d misses (pp)", "d cost (%)");
+    println!("================ SUMMARY: Learned vs best competitor (20 test seeds) ================");
+    println!(
+        "{:<10} {:>7} | {:<10} {:>16} | {:>16} | {:>17} | {:>17} | cheaper",
+        "scenario", "startup", "competitor", "its miss/cost", "Learned m/c", "d misses (pp)", "d cost (%)"
+    );
     for s in &summary {
         println!(
-            "{:<10} {:>5} s | {:>6.2}% / {:>6.0} | {:>6.2}% / {:>6.0} | {:>+7.2} +-{:<6.2} | {:>+7.1} +-{:<6.1} | {}/{}",
-            s.label, s.startup, s.ma_miss, s.ma_cost, s.ai_miss, s.ai_cost,
+            "{:<10} {:>5} s | {:<10} {:>6.2}% / {:>6.0} | {:>6.2}% / {:>6.0} | {:>+7.2} +-{:<6.2} | {:>+7.1} +-{:<6.1} | {}/{}",
+            s.label, s.startup, s.rival, s.rv_miss, s.rv_cost, s.ai_miss, s.ai_cost,
             s.dmiss, s.dmiss_ci, s.dcost, s.dcost_ci, s.cheaper, test.len()
         );
     }
