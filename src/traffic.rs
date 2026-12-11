@@ -4,6 +4,7 @@ use std::f64::consts::PI;
 pub enum Scenario {
     Steady,
     Wave,
+    Recurring,
     Spike,
     SlowProvider,
 }
@@ -17,6 +18,14 @@ impl Scenario {
             Scenario::Spike => {
                 if t >= 200.0 && t < 230.0 {
                     120.0
+                } else {
+                    30.0
+                }
+            },
+            Scenario::Recurring => {
+                let phase = t % 120.0;
+                if phase >= 60.0 && phase < 80.0 {
+                    110.0
                 } else {
                     30.0
                 }
@@ -44,6 +53,7 @@ impl Scenario {
         match self {
             Scenario::Steady => 40.0,
             Scenario::Wave => 65.0,
+              Scenario::Recurring => 110.0,
             Scenario::Spike => 120.0,
             Scenario::SlowProvider => 40.0,
         }
